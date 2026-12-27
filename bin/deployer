@@ -73,23 +73,149 @@ recharger_php() {
     distant "sudo systemctl reload '$PHP_FPM'"
 }
 
+# Les versions du serveur, de la plus ancienne à la plus récente : « + <version> » si elle a déjà répondu en ligne
+# (fichier .en-ligne posé après la vérification), « - <version> » sinon (déploiement raté, ou version d'avant ce marquage)
+versions() {
+    distant "cd '$DOSSIER/releases' && for v in *; do if test -e \"\$v/.en-ligne\"; then echo \"+ \$v\"; else echo \"- \$v\"; fi; done" \
+        | grep -E '^[+-] [0-9]{8}-' | sort -k 2
+}
+
+# --- état et nettoyage en cas d'erreur -------------------------------------------------------------------
+
+phase=construction
+maintenance_posee=false
+sauvegarde_faite=false
+termine=false
+
+# Un seul déploiement à la fois : mkdir réussit pour un seul des deux, même lancés de deux machines
+verrou=$DOSSIER/shared/deploiement.verrou
+verrou_pris=false
+
+prendre_le_verrou() {
+    local auteur reponse
+    auteur="$(id -un) sur $(hostname -s), le $(date '+%d/%m/%Y à %H:%M')"
+    auteur=${auteur//\'/ }
+    reponse=$(distant "if mkdir '$verrou' 2> /dev/null; then echo '$auteur' > '$verrou/auteur'; echo pris; \
+        elif test -d '$verrou'; then echo occupé; cat '$verrou/auteur' 2> /dev/null || true; \
+        else echo impossible; fi")
+    case $reponse in
+        pris) verrou_pris=true ;;
+        occupé*)
+            echo "Un autre déploiement est en cours :${reponse#occupé}" | tr '\n' ' ' >&2
+            echo >&2
+            echo "S'il a été coupé net et que rien ne tourne plus : ssh $SSH_HOTE rm -r $verrou" >&2
+            termine=true
+            exit 1
+            ;;
+        *)
+            echo "Impossible de créer $verrou (droits de shared/ ?)." >&2
+            exit 1
+            ;;
+    esac
+}
+
+rendre_le_verrou() {
+    distant "rm -rf '$verrou'" || echo "Verrou à retirer à la main : ssh $SSH_HOTE rm -r $verrou" >&2
+}
+
+rouvrir_le_site() {
+    if ! $maintenance_posee; then
+        return 0
+    fi
+    if distant "sudo -u '$utilisateur' rm -f '$DOSSIER/current/var/maintenance'"; then
+        echo "Le site est rouvert." >&2
+    else
+        echo "ATTENTION, le site est peut-être resté en maintenance." >&2
+        echo "Pour le rouvrir : ssh $SSH_HOTE sudo rm $DOSSIER/current/var/maintenance" >&2
+    fi
+}
+
+expliquer_l_echec() {
+    echo >&2
+    case $phase in
+        envoi | sauvegarde)
+            # current n'a pas bougé : on rouvre et on jette la version à moitié envoyée
+            echo "Échec ($phase) : la version en ligne n'a pas changé." >&2
+            rouvrir_le_site
+            distant "sudo rm -rf '$version'" || echo "À effacer à la main sur le serveur : $version" >&2
+            ;;
+        migration)
+            echo "Les migrations ou le cache:warmup ont échoué : current n'a pas bougé, le site reste en maintenance." >&2
+            echo "Pour le rouvrir : ssh $SSH_HOTE sudo rm $DOSSIER/current/var/maintenance" >&2
+            if $sauvegarde_faite; then
+                echo "Si la base a été modifiée, restaurez la copie de déploiement (docs/deploiement.md)." >&2
+            fi
+            ;;
+        bascule | verification)
+            if [[ $(distant "readlink '$DOSSIER/current'") == "releases/$dossier_version" ]]; then
+                echo "Échec ($phase), la nouvelle version est en place. Retour arrière : bin/deployer --revenir" >&2
+            else
+                echo "Échec ($phase) : current n'a pas bougé (ou le serveur ne répond plus), le site reste en maintenance." >&2
+                echo "Les migrations sont jouées. Pour le rouvrir : ssh $SSH_HOTE sudo rm $DOSSIER/current/var/maintenance" >&2
+            fi
+            ;;
+        retour)
+            echo "Échec du retour arrière : vérifiez la version en place (ssh $SSH_HOTE readlink $DOSSIER/current)." >&2
+            ;;
+        *)
+            echo "Échec ($phase), rien n'a été touché sur le serveur." >&2
+            ;;
+    esac
+}
+
+# Un seul piège, sur la sortie : un piège ERR ne se déclenche pas dans les fonctions (distant, console), ni sur Ctrl+C
+a_la_sortie() {
+    local code=$?
+    trap - EXIT
+    trap '' INT TERM HUP
+    set +e
+    # la construction est lourde mais rien n'en reste après le script ; sans le verrou, c'est celle d'un autre déploiement
+    if $verrou_pris; then
+        rm -rf "${construction:?}"
+    fi
+    if ! $termine; then
+        expliquer_l_echec
+        ((code == 0)) && code=1
+    fi
+    if $verrou_pris; then
+        rendre_le_verrou
+    fi
+    exit "$code"
+}
+trap a_la_sortie EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
 # --- retour arrière --------------------------------------------------------------------------------------
 
 if $revenir; then
     etape "Retour à la version précédente"
+    phase=retour
+    prendre_le_verrou
     actuelle=$(distant "basename \"\$(readlink '$DOSSIER/current')\"")
-    precedente=$(distant "ls -1 '$DOSSIER/releases'" | grep -E '^[0-9]{8}-' | sort | grep -B1 -x "$actuelle" | head -n 1 || true)
+    liste=$(versions)
+    if grep -q '^+' <<< "$liste"; then
+        precedente=$(awk -v actuelle="$actuelle" '$1 == "+" && $2 < actuelle { v = $2 } END { print v }' <<< "$liste")
+    else
+        echo "Aucune version n'est marquée « en ligne » (déploiements d'avant ce marquage) : on prend la précédente par date."
+        precedente=$(awk -v actuelle="$actuelle" '$2 < actuelle { v = $2 } END { print v }' <<< "$liste")
+    fi
     if [[ -z $precedente || $precedente == "$actuelle" ]]; then
         echo "Pas de version précédente à rétablir (actuelle : $actuelle)." >&2
+        termine=true
         exit 1
     fi
     # la version quittée pendant un déploiement a pu garder son fichier de maintenance
     distant "sudo -u '$utilisateur' rm -f '$DOSSIER/releases/$precedente/var/maintenance' \
         && cd '$DOSSIER' && ln -sfn 'releases/$precedente' current.tmp && mv -T current.tmp current"
     recharger_php
+    # la version quittée ne doit plus servir de retour arrière
+    distant "rm -f '$DOSSIER/releases/$actuelle/.en-ligne'"
     echo "current : $actuelle -> $precedente"
     echo "La base n'a pas bougé : si des migrations ont été jouées par $actuelle, restaurez la sauvegarde"
     echo "de déploiement (docs/deploiement.md, « Restauration »)."
+    termine=true
     exit 0
 fi
 
@@ -97,6 +223,7 @@ fi
 
 if ! $essai && [[ -n $(git -C "$racine" status --porcelain) ]]; then
     echo "Des modifications ne sont pas commitées : seul le dernier commit est déployé. Commitez ou rangez-les." >&2
+    termine=true
     exit 1
 fi
 # déployer un code plus ancien que la prod casse le site : les migrations déjà jouées ne correspondent plus
@@ -105,7 +232,8 @@ if git -C "$racine" remote | grep -q .; then
     if git -C "$racine" rev-parse --abbrev-ref '@{u}' > /dev/null 2>&1; then
         retard=$(git -C "$racine" rev-list --count 'HEAD..@{u}')
         if ((retard > 0)); then
-            echo "La branche est en retard de $retard commit(s) sur le remote : git pull avant de déployer." >&2
+            echo "La branche est en retard de $retard commit$( ((retard > 1)) && echo s ) sur le remote : git pull avant de déployer." >&2
+            termine=true
             exit 1
         fi
     fi
@@ -114,13 +242,16 @@ fi
 etape "Vérification du serveur"
 if ! distant "test -f '$DOSSIER/shared/.env.local'"; then
     echo "Serveur injoignable ou pas de $DOSSIER/shared/.env.local : voir docs/deploiement.md." >&2
+    termine=true
     exit 1
 fi
+prendre_le_verrou
 
 sha=$(git -C "$racine" rev-parse --short HEAD)
 actuelle=$(distant "readlink '$DOSSIER/current' || true")
 if ! $essai && ! $force && [[ $actuelle == *"-$sha" ]]; then
     echo "Le serveur est déjà sur le commit $sha, rien à envoyer (--force pour redéployer)."
+    termine=true
     exit 0
 fi
 
@@ -132,45 +263,6 @@ else
 fi
 version=$DOSSIER/releases/$dossier_version
 
-# --- état et nettoyage en cas d'erreur -------------------------------------------------------------------
-
-phase=construction
-maintenance_posee=false
-sauvegarde_faite=false
-
-en_cas_d_erreur() {
-    local code=$?
-    trap - ERR
-    echo >&2
-    case $phase in
-        envoi | sauvegarde)
-            # current n'a pas bougé : on rouvre et on jette la version à moitié envoyée
-            if $maintenance_posee; then
-                distant "sudo -u '$utilisateur' rm -f '$DOSSIER/current/var/maintenance'" || true
-            fi
-            distant "sudo rm -rf '$version'" || true
-            echo "Échec ($phase) : rien n'a changé sur le serveur, le site est rouvert." >&2
-            ;;
-        migration)
-            echo "Les migrations ou le cache:warmup ont échoué : current n'a pas bougé, le site reste en maintenance." >&2
-            echo "Pour le rouvrir : ssh $SSH_HOTE sudo rm $DOSSIER/current/var/maintenance" >&2
-            if $sauvegarde_faite; then
-                echo "Si la base a été modifiée, restaurez la copie de déploiement (docs/deploiement.md)." >&2
-            fi
-            ;;
-        bascule | verification)
-            echo "Échec ($phase). Retour arrière : bin/deployer --revenir" >&2
-            ;;
-        *)
-            echo "Échec ($phase), rien n'a été touché sur le serveur." >&2
-            ;;
-    esac
-    exit "$code"
-}
-trap en_cas_d_erreur ERR
-# la construction est lourde mais rien n'en reste après le script
-trap 'rm -rf "${construction:?}"' EXIT
-
 # --- construction ----------------------------------------------------------------------------------------
 
 etape "Construction de $(git -C "$racine" log -1 --format='%h %s')"
@@ -181,6 +273,8 @@ git -C "$racine" archive HEAD | tar -x -C "$construction"
 (
     cd "$construction"
     export APP_ENV=prod APP_DEBUG=0 APP_SECRET=construction
+    # le cache:clear des scripts composer dépasse les 128 Mo du php.ini par défaut de Homebrew
+    export COMPOSER_MEMORY_LIMIT=-1
     composer install --no-dev --optimize-autoloader --classmap-authoritative --no-interaction --no-progress --quiet
     if [[ -f webpack.config.js ]]; then
         # Encore : public/build/ n'est pas versionné (composer d'abord : des paquets npm pointent vers vendor/)
@@ -228,10 +322,15 @@ for partage in ${PARTAGES:-}; do
 done
 echo "$(du -sh "$construction" | cut -f1) construits, envoyés."
 # code plus ancien que la prod (branche locale en retard, mauvaise branche) : la base a des migrations inconnues
-if distant "test -f '$DOSSIER/shared/data_prod.db'" \
-    && console "$version" doctrine:migrations:list --no-interaction 2>/dev/null | grep -q 'not available'; then
-    echo "La base de prod a des migrations absentes de ce code : il est plus ancien que la prod (git pull ?)." >&2
-    false
+# « oui » ou « non » : une erreur SSH arrête le script, au lieu de passer pour « pas de base » (migration sans sauvegarde)
+base_existe=$(distant "if test -f '$DOSSIER/shared/data_prod.db'; then echo oui; else echo non; fi")
+if [[ $base_existe == oui ]]; then
+    # capturé avant d'être lu : « | grep -q » ferme le tube trop tôt et, avec pipefail, ferait sauter ce contrôle
+    migrations=$(console "$version" doctrine:migrations:list --no-interaction)
+    if [[ $migrations == *'not available'* ]]; then
+        echo "La base de prod a des migrations absentes de ce code : il est plus ancien que la prod (git pull ?)." >&2
+        exit 1
+    fi
 fi
 
 # --- essai -----------------------------------------------------------------------------------------------
@@ -246,6 +345,7 @@ if $essai; then
     distant "sudo rm -rf '$version'"
     echo
     echo "Essai terminé, rien n'a changé sur le serveur."
+    termine=true
     exit 0
 fi
 
@@ -254,12 +354,13 @@ fi
 phase=sauvegarde
 if [[ -n $actuelle ]]; then
     etape "Maintenance"
-    distant "sudo -u '$utilisateur' touch '$DOSSIER/current/var/maintenance'"
+    # noté avant : si la connexion tombe juste après, le nettoyage rouvre quand même
     maintenance_posee=true
+    distant "sudo -u '$utilisateur' touch '$DOSSIER/current/var/maintenance'"
     echo "Site en maintenance."
 fi
 
-if distant "test -f '$DOSSIER/shared/data_prod.db'"; then
+if [[ $base_existe == oui ]]; then
     # copie cohérente par sqlite3 (indépendante de l'appli), gardée 10 déploiements
     etape "Sauvegarde de la base"
     distant "sudo -u '$utilisateur' sh -c 'mkdir -p \"$DOSSIER/shared/sauvegardes/deploiements\" \
@@ -277,10 +378,16 @@ fi
 phase=migration
 etape "Migrations"
 console "$version" doctrine:migrations:migrate --no-interaction --allow-no-migration
-if console "$version" list app 2>/dev/null | grep -q 'app:cles-etrangeres:verifier'; then
+commandes=$(console "$version" list --raw)
+if [[ $commandes == *'app:cles-etrangeres:verifier'* ]]; then
     console "$version" app:cles-etrangeres:verifier --no-interaction
 fi
 console "$version" cache:warmup
+
+# Premier déploiement avec ce marquage : la version qu'on quitte était en ligne, --revenir doit pouvoir y retourner
+if [[ -n $actuelle ]]; then
+    distant "cd '$DOSSIER' && { find releases -mindepth 2 -maxdepth 2 -name .en-ligne | grep -q . || touch '$actuelle/.en-ligne'; }"
+fi
 
 # --- bascule ---------------------------------------------------------------------------------------------
 
@@ -311,14 +418,24 @@ if [[ $reponse != 200 ]]; then
     echo "$URL_SITE$CHEMIN_VERIF répond $reponse au lieu de 200." >&2
     false
 fi
+distant "touch '$version/.en-ligne'"
 echo "Le site répond 200."
 
 # --- ménage ----------------------------------------------------------------------------------------------
 
 phase=menage
-trap - ERR
+termine=true
 etape "Ménage"
-distant "cd '$DOSSIER/releases' && ls -1 | grep -E '^[0-9]{8}-' | sort | head -n -5 | xargs -r sudo rm -rf" || true
+# les déploiements ratés (non marqués, plus récents que la première version marquée) partent, on garde les 5 dernières autres
+perimees=$(versions | awk -v nouvelle="$dossier_version" '
+    $2 == nouvelle { next }
+    $1 == "+" { marquee = 1 }
+    $1 == "-" && marquee { print $2; next }
+    { gardees[++n] = $2 }
+    END { for (i = 1; i <= n - 4; i++) print gardees[i] }' | tr '\n' ' ') || true
+if [[ -n $perimees ]]; then
+    distant "cd '$DOSSIER/releases' && sudo rm -rf $perimees" || true
+fi
 echo "5 dernières versions gardées."
 echo
 echo "Déployé : $dossier_version"

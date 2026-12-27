@@ -127,6 +127,50 @@ class JournalErreursHandlerTest extends TestCase
         self::assertNull($lignes[0]['url']);
     }
 
+    public function testLesTrousDuMessageSontRemplis(): void
+    {
+        $handler = $this->handler();
+        $handler->handle($this->enregistrement('Envoi {numero} impossible : {raison}', ['numero' => 12, 'raison' => 'délai dépassé']));
+        $handler->handle($this->enregistrement('Envoi {numero} impossible : {raison}', ['numero' => 13, 'raison' => 'délai dépassé']));
+        $handler->handle($this->enregistrement('Envoi {numero} impossible : {raison}', ['numero' => 14, 'raison' => 'refusé']));
+        $handler->handle($this->enregistrement('Saisie {donnees}, {absent}', ['donnees' => ['motDePasse' => 'secret']]));
+
+        $lignes = $this->lignes();
+        self::assertSame('Envoi 12 impossible : délai dépassé', $lignes[0]['message']);
+        // même cause, même groupe ; autre cause, autre groupe
+        self::assertSame($lignes[0]['empreinte'], $lignes[1]['empreinte']);
+        self::assertNotSame($lignes[0]['empreinte'], $lignes[2]['empreinte']);
+        self::assertSame('Saisie [tableau], {absent}', $lignes[3]['message']);
+    }
+
+    public function testUnCompteIllisibleNEmpechePasDEcrire(): void
+    {
+        $securite = $this->createStub(Security::class);
+        $securite->method('getUser')->willThrowException(new \PDOException('base abîmée'));
+        $handler = new JournalErreursHandler($this->fichier, \dirname(__DIR__, 2), new RequestStack(), $securite);
+
+        $handler->handle($this->enregistrement('Base en panne'));
+
+        self::assertSame(['Base en panne', null], [$this->lignes()[0]['message'], $this->lignes()[0]['compte']]);
+    }
+
+    public function testUnJetonDansLeCheminEstMasque(): void
+    {
+        $chemins = [
+            '/mot-de-passe/' . str_repeat('3f9a', 16) => '/mot-de-passe/…',
+            '/invitation/' . str_repeat('3f9a', 16) . '/rejoindre' => '/invitation/…/rejoindre',
+            '/lien/dGhpcy1pcy1hLXRva2Vu_9' => '/lien/…',
+            '/lien/k3j5h2k4j5h6k3j4h5k6' => '/lien/…',
+            '/actualites/retour-sur-le-stage-de-noel-2026' => '/actualites/retour-sur-le-stage-de-noel-2026',
+            '/admin/dossier/1234' => '/admin/dossier/1234',
+        ];
+        foreach (array_keys($chemins) as $chemin) {
+            $this->handler(Request::create($chemin))->handle($this->enregistrement('Plantage'));
+        }
+
+        self::assertSame(array_values($chemins), array_column($this->lignes(), 'url'));
+    }
+
     public function testRotationA5Mo(): void
     {
         mkdir($this->dossier, 0700, true);

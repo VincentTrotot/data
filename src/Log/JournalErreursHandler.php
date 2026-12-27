@@ -2,10 +2,10 @@
 
 namespace App\Log;
 
-use App\Entity\Security\Utilisateur;
 use Monolog\Handler\AbstractProcessingHandler;
 use Monolog\Level;
 use Monolog\LogRecord;
+use Monolog\Processor\PsrLogMessageProcessor;
 use Symfony\Bundle\SecurityBundle\Security;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\HttpFoundation\RequestStack;
@@ -26,7 +26,8 @@ class JournalErreursHandler extends AbstractProcessingHandler
         #[Autowire('%kernel.project_dir%')]
         private string $racine,
         private RequestStack $requestStack,
-        private Security $security,
+        // null quand l'appli n'a pas de comptes (pas de SecurityBundle)
+        private ?Security $security = null,
     ) {
         parent::__construct(Level::Error, true);
     }
@@ -38,6 +39,7 @@ class JournalErreursHandler extends AbstractProcessingHandler
             if ($exception instanceof HttpExceptionInterface && $exception->getStatusCode() < 500) {
                 return;
             }
+            $record = $this->completer($record);
             $ligne = json_encode(
                 $this->ligne($record, $exception instanceof \Throwable ? $exception : null),
                 JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR
@@ -47,25 +49,37 @@ class JournalErreursHandler extends AbstractProcessingHandler
             if (!is_dir($dossier)) {
                 @mkdir($dossier, 0700, true);
             }
-            clearstatcache(true, $this->fichier);
-            if (is_file($this->fichier) && filesize($this->fichier) > self::TAILLE_MAXIMALE) {
-                @rename($this->fichier, $this->fichier . '.1');
-            }
-            $neuf = !is_file($this->fichier);
-            @file_put_contents($this->fichier, $ligne . "\n", FILE_APPEND | LOCK_EX);
-            if ($neuf) {
-                @chmod($this->fichier, 0600);
-            }
+            JournalErreurs::verrouiller($this->fichier, function () use ($ligne): void {
+                clearstatcache(true, $this->fichier);
+                if (is_file($this->fichier) && filesize($this->fichier) > self::TAILLE_MAXIMALE) {
+                    @rename($this->fichier, $this->fichier . '.1');
+                }
+                $neuf = !is_file($this->fichier);
+                @file_put_contents($this->fichier, $ligne . "\n", FILE_APPEND | LOCK_EX);
+                if ($neuf) {
+                    @chmod($this->fichier, 0600);
+                }
+            });
         } catch (\Throwable) {
             // le journal des erreurs ne doit jamais en provoquer une
         }
+    }
+
+    /**
+     * Remplace les trous du message (« Envoi impossible : {raison} ») par leurs valeurs : MonologBundle ne le fait pas pour un
+     * handler « type: service ». Un tableau n'est pas recopié, il pourrait contenir un formulaire entier.
+     */
+    private function completer(LogRecord $record): LogRecord
+    {
+        $contexte = array_map(static fn (mixed $valeur): mixed => \is_array($valeur) ? '[tableau]' : $valeur, $record->context);
+
+        return (new PsrLogMessageProcessor())($record->with(context: $contexte));
     }
 
     /** @return array<string, mixed> */
     private function ligne(LogRecord $record, ?\Throwable $exception): array
     {
         $requete = $this->requestStack->getMainRequest();
-        $utilisateur = $this->security->getUser();
         $message = $this->couper($record->message);
 
         /** @var array{classe: string, message: string, fichier: string, ligne: int, trace: list<string>, precedente?: array{classe: string, message: string}}|null $detail */
@@ -99,12 +113,38 @@ class JournalErreursHandler extends AbstractProcessingHandler
             'canal' => $record->channel,
             'message' => $message,
             'exception' => $detail,
-            'url' => $requete?->getPathInfo(),
+            'url' => $requete === null ? null : $this->masquer($requete->getPathInfo()),
             'methode' => $requete?->getMethod(),
             'commande' => $commande,
-            'compte' => $utilisateur instanceof Utilisateur ? $utilisateur->getId() : null,
+            'compte' => $this->compte(),
             'empreinte' => $this->empreinte($record, $detail),
         ];
+    }
+
+    /** Base en panne : lire le compte peut lever une seconde exception, qui ne doit pas empêcher d'écrire la première */
+    private function compte(): ?int
+    {
+        try {
+            $utilisateur = $this->security?->getUser();
+
+            return $utilisateur !== null && method_exists($utilisateur, 'getId') ? $utilisateur->getId() : null;
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * Retire du chemin ce qui ressemble à un jeton (/mot-de-passe/3f9a…) : 20 caractères ou plus, en hexadécimal,
+     * en lettres et chiffres mêlés sans tiret, ou avec des majuscules (base64url).
+     * Un titre d'article en minuscules et tirets reste lisible.
+     */
+    private function masquer(string $chemin): string
+    {
+        return (string) preg_replace_callback('/[A-Za-z0-9_-]{20,}/', static function (array $trouve): string {
+            $jeton = preg_match('/^[0-9a-f-]+$|^(?=.*\d)[a-z0-9]+$|[A-Z]/', $trouve[0]) === 1;
+
+            return $jeton ? '…' : $trouve[0];
+        }, $chemin);
     }
 
     /** @param array{classe: string, message: string, fichier: string, ligne: int, trace: list<string>}|null $detail */

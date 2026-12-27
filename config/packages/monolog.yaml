@@ -56,6 +56,12 @@ when@prod:
                 path: php://stderr
                 level: debug
                 formatter: monolog.formatter.json
+            # les avertissements sans erreur dans la même requête : fingers_crossed ne les laisserait jamais sortir
+            avertissements:
+                type: filter
+                accepted_levels: [warning]
+                handler: nested
+                channels: ["!deprecation", "!event"]
             console:
                 type: console
                 process_psr_3_messages: false

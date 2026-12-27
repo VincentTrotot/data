@@ -18,6 +18,7 @@ class JournalErreursTest extends TestCase
     {
         @unlink($this->fichier);
         @unlink($this->fichier . '.1');
+        @unlink($this->fichier . '.verrou');
     }
 
     /** @return array<string, mixed> */
@@ -101,6 +102,32 @@ class JournalErreursTest extends TestCase
 
         self::assertSame(2, $retirees);
         self::assertFileDoesNotExist($this->fichier . '.1');
+        self::assertSame(['bbbbbbbbbbbb'], array_column($this->journal()->groupes(), 'empreinte'));
+    }
+
+    /** Un autre processus écrit pendant qu'on tient le verrou : la purge attend, puis garde sa ligne */
+    public function testLaPurgeAttendLaFinDUneEcriture(): void
+    {
+        $this->ecrire([$this->ligne('aaaaaaaaaaaa', '2026-09-01T10:00:00+02:00')]);
+        $code = \sprintf(
+            'require %s; echo "pret\n"; $journal = new App\Log\JournalErreurs(%s);'
+                . ' echo $journal->purger(new DateTimeImmutable("2026-10-01"));',
+            var_export(\dirname(__DIR__, 2) . '/vendor/autoload.php', true),
+            var_export($this->fichier, true),
+        );
+        $processus = null;
+        $tubes = [];
+        JournalErreurs::verrouiller($this->fichier, function () use ($code, &$processus, &$tubes): void {
+            $processus = proc_open([PHP_BINARY, '-r', $code], [1 => ['pipe', 'w']], $tubes);
+            self::assertIsResource($processus);
+            self::assertSame("pret\n", fgets($tubes[1]));
+            usleep(200_000);
+            self::assertTrue(proc_get_status($processus)['running'], 'la purge devait attendre');
+            $nouvelle = json_encode($this->ligne('bbbbbbbbbbbb', '2026-10-20T10:00:00+02:00'));
+            file_put_contents($this->fichier, $nouvelle . "\n", FILE_APPEND);
+        });
+
+        self::assertSame('1', stream_get_contents($tubes[1]));
         self::assertSame(['bbbbbbbbbbbb'], array_column($this->journal()->groupes(), 'empreinte'));
     }
 

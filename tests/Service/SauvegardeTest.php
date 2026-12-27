@@ -186,6 +186,42 @@ class SauvegardeTest extends KernelTestCase
         self::assertNull($sauvegarde->compteRendu());
     }
 
+    public function testUneCopieTronqueeEstRefuseeEtNeLaisseRien(): void
+    {
+        // disque plein : la compression s'arrête au milieu sans le dire
+        $sauvegarde = new class(self::service(Connection::class), new MockClock('2026-10-24 03:00'), $this->dossier) extends Sauvegarde {
+            protected function compresser(string $source, string $destination): void
+            {
+                parent::compresser($source, $destination);
+                \file_put_contents($destination, \substr((string) \file_get_contents($destination), 0, 200));
+            }
+        };
+
+        try {
+            $sauvegarde->sauvegarder();
+            self::fail('Une copie tronquée a été acceptée');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('incomplète', $e->getMessage());
+        }
+        self::assertSame([], \glob($this->dossier . '/*') ?: []);
+    }
+
+    public function testUnCompteRenduImpossibleAEcrireGardeLePrecedent(): void
+    {
+        $sauvegarde = $this->sauvegarde('2026-11-01 10:00');
+        $sauvegarde->ecrireCompteRendu(['debut' => 'hier']);
+        \mkdir($this->dossier . '/derniere-execution.json.tmp');
+
+        try {
+            $sauvegarde->ecrireCompteRendu(['debut' => 'maintenant']);
+            self::fail('L\'échec d\'écriture est passé sous silence');
+        } catch (\RuntimeException) {
+            self::assertSame(['debut' => 'hier'], $sauvegarde->compteRendu());
+        } finally {
+            \rmdir($this->dossier . '/derniere-execution.json.tmp');
+        }
+    }
+
     private function sauvegarde(string $maintenant): Sauvegarde
     {
         return new Sauvegarde(self::service(Connection::class), new MockClock($maintenant), $this->dossier);

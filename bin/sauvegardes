@@ -39,10 +39,14 @@ if [[ -z $derniere ]]; then
     echo "Aucune sauvegarde sur le serveur : le cron est-il en place ? (docs/deploiement.md)" >&2
     exit 1
 fi
-echo "$((apres - avant)) nouvelle(s) sauvegarde(s), $apres en tout dans $local_dir"
+nouvelles=$((apres - avant))
+if ((nouvelles > 1)); then mot="nouvelles sauvegardes"; else mot="nouvelle sauvegarde"; fi
+echo "$nouvelles $mot, $apres en tout dans $local_dir"
 date_derniere=$(basename "$derniere" .db.gz | sed 's/^data-//')
 echo "Dernière : $date_derniere"
-if [[ $date_derniere < $(date -v-2d +%Y-%m-%d) ]]; then
+# date -v (macOS, BSD) ou date -d (Linux, GNU) : l'un ou l'autre selon la machine
+limite=$(date -v-2d +%Y-%m-%d 2> /dev/null || date -d '2 days ago' +%Y-%m-%d)
+if [[ $date_derniere < $limite ]]; then
     echo "Attention : la dernière sauvegarde du serveur a plus de deux jours, vérifiez la crontab de s-data." >&2
 fi
 

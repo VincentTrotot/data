@@ -60,12 +60,23 @@ class Sauvegarde
         if (\is_file($copie)) {
             \unlink($copie);
         }
-        $this->connection->executeStatement('VACUUM INTO ?', [$copie]);
-        $this->compresser($copie, $fichier . '.partiel');
-        \unlink($copie);
-        // le nom définitif seulement une fois le fichier complet : make sauvegarde ne rapatrie pas une copie partielle
-        \rename($fichier . '.partiel', $fichier);
-        \chmod($fichier, 0o600);
+        $partiel = $fichier . '.partiel';
+        try {
+            $this->connection->executeStatement('VACUUM INTO ?', [$copie]);
+            $this->compresser($copie, $partiel);
+            $this->controler($copie, $partiel);
+            // le nom définitif seulement une fois le fichier complet et relu : un disque plein ne donne pas une fausse copie
+            if (!@\chmod($partiel, 0o600) || !@\rename($partiel, $fichier)) {
+                throw new \RuntimeException('Impossible d\'enregistrer la sauvegarde ' . \basename($fichier));
+            }
+        } finally {
+            // rien ne traîne après un échec (la copie brute contient toute la base)
+            foreach ([$copie, $partiel] as $reste) {
+                if (\is_file($reste)) {
+                    \unlink($reste);
+                }
+            }
+        }
 
         return $fichier;
     }
@@ -137,9 +148,14 @@ class Sauvegarde
         $this->creerDossier();
         $fichier = $this->dossier . '/' . self::COMPTE_RENDU;
         $temporaire = $fichier . '.tmp';
-        \file_put_contents($temporaire, \json_encode($compteRendu, \JSON_THROW_ON_ERROR | \JSON_PRETTY_PRINT));
-        \chmod($temporaire, 0o600);
-        \rename($temporaire, $fichier);
+        $json = \json_encode($compteRendu, \JSON_THROW_ON_ERROR | \JSON_PRETTY_PRINT);
+        // une écriture incomplète (disque plein) ne remplace pas le compte rendu précédent
+        if (@\file_put_contents($temporaire, $json) !== \strlen($json) || !@\chmod($temporaire, 0o600) || !@\rename($temporaire, $fichier)) {
+            if (\is_file($temporaire)) {
+                \unlink($temporaire);
+            }
+            throw new \RuntimeException('Impossible d\'écrire le compte rendu de la sauvegarde');
+        }
     }
 
     /** @return array<string, mixed>|null null si absent ou illisible */
@@ -217,17 +233,43 @@ class Sauvegarde
         }
     }
 
-    private function compresser(string $source, string $destination): void
+    // protected : les tests simulent un disque plein
+    protected function compresser(string $source, string $destination): void
     {
-        $entree = \fopen($source, 'rb');
-        $sortie = \gzopen($destination, 'wb9');
+        $entree = @\fopen($source, 'rb');
+        $sortie = @\gzopen($destination, 'wb9');
         if ($entree === false || $sortie === false) {
             throw new \RuntimeException('Impossible de compresser la sauvegarde');
         }
-        while (!\feof($entree)) {
-            \gzwrite($sortie, (string) \fread($entree, 1 << 20));
+        $complet = true;
+        while ($complet && !\feof($entree)) {
+            $bloc = \fread($entree, 1 << 20);
+            $complet = $bloc !== false && @\gzwrite($sortie, $bloc) === \strlen($bloc);
         }
         \fclose($entree);
-        \gzclose($sortie);
+        if (!@\gzclose($sortie) || !$complet) {
+            throw new \RuntimeException('Compression de la sauvegarde interrompue (disque plein ?)');
+        }
+    }
+
+    /** Relit la copie compressée en entier : elle doit redonner exactement la base copiée */
+    private function controler(string $source, string $compresse): void
+    {
+        $flux = @\gzopen($compresse, 'rb');
+        if ($flux === false) {
+            throw new \RuntimeException('Sauvegarde compressée illisible');
+        }
+        $empreinte = \hash_init('sha256');
+        while (!\gzeof($flux)) {
+            $bloc = @\gzread($flux, 1 << 20);
+            if ($bloc === false || $bloc === '') {
+                break;
+            }
+            \hash_update($empreinte, $bloc);
+        }
+        \gzclose($flux);
+        if (\hash_final($empreinte) !== \hash_file('sha256', $source)) {
+            throw new \RuntimeException('Sauvegarde compressée incomplète (disque plein ?)');
+        }
     }
 }

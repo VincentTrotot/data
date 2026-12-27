@@ -92,17 +92,53 @@ class JournalErreurs
         return \count($vues);
     }
 
+    /**
+     * Une seule écriture à la fois (ajout, rotation, purge) : sans ce verrou, une ligne ajoutée pendant la purge,
+     * ou l'historique après une double rotation, serait perdu. Fichier à part, car le journal est renommé.
+     * Verrou impossible à ouvrir : on écrit quand même.
+     *
+     * @template T
+     *
+     * @param callable(): T $action
+     *
+     * @return T
+     */
+    public static function verrouiller(string $fichier, callable $action): mixed
+    {
+        $verrou = @fopen($fichier . '.verrou', 'c');
+        if ($verrou === false) {
+            return $action();
+        }
+        try {
+            @chmod($fichier . '.verrou', 0600);
+            flock($verrou, LOCK_EX);
+
+            return $action();
+        } finally {
+            // sans LOCK_UN, un processus lancé entre-temps garderait le verrou avec sa copie du fichier ouvert
+            flock($verrou, LOCK_UN);
+            fclose($verrou);
+        }
+    }
+
     public function vider(): void
     {
-        foreach ([$this->fichier, $this->fichier . '.1'] as $chemin) {
-            if (is_file($chemin)) {
-                @unlink($chemin);
+        self::verrouiller($this->fichier, function (): void {
+            foreach ([$this->fichier, $this->fichier . '.1'] as $chemin) {
+                if (is_file($chemin)) {
+                    @unlink($chemin);
+                }
             }
-        }
+        });
     }
 
     /** Retire les lignes plus anciennes que la date ; renvoie leur nombre */
     public function purger(\DateTimeImmutable $avant): int
+    {
+        return self::verrouiller($this->fichier, fn (): int => $this->retirerAvant($avant));
+    }
+
+    private function retirerAvant(\DateTimeImmutable $avant): int
     {
         $retirees = 0;
         foreach ([$this->fichier . '.1', $this->fichier] as $chemin) {
